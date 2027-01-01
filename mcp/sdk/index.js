@@ -10,18 +10,50 @@
 // are the explicit secret-revealing calls.
 
 export class PinewellVault {
-  constructor({ url = "https://pinewell-vault-mcp.talltower100.workers.dev", token } = {}) {
-    if (!token) throw new Error("PinewellVault: token is required (MCP_AUTH_TOKEN)");
+  // Auth: either { token } (static MCP_AUTH_TOKEN) or OAuth 2.0 client
+  // credentials { clientId, clientSecret, scope = "vault" } — the SDK fetches
+  // and caches an access token from POST /oauth/token automatically.
+  constructor({ url = "https://pinewell-vault-mcp.talltower100.workers.dev", token, clientId, clientSecret, scope = "vault" } = {}) {
+    if (!token && !(clientId && clientSecret)) {
+      throw new Error("PinewellVault: pass token, or clientId + clientSecret (OAuth client credentials)");
+    }
     this.url = url.replace(/\/$/, "");
-    this.token = token;
+    this.token = token || null;
+    this.clientId = clientId;
+    this.clientSecret = clientSecret;
+    this.scope = scope;
+    this._accessToken = null;
+    this._accessTokenExpiresAt = 0;
     this._id = 0;
+  }
+
+  async _bearer() {
+    if (this.token) return this.token;
+    if (this._accessToken && this._accessTokenExpiresAt > Date.now() + 30_000) return this._accessToken;
+    const resp = await fetch(`${this.url}/oauth/token`, {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({
+        grant_type: "client_credentials",
+        client_id: this.clientId,
+        client_secret: this.clientSecret,
+        scope: this.scope,
+      }),
+    });
+    const data = await resp.json().catch(() => null);
+    if (!resp.ok || !data?.access_token) {
+      throw new Error(`OAuth token request failed (${resp.status}): ${data?.error_description || data?.error || ""}`);
+    }
+    this._accessToken = data.access_token;
+    this._accessTokenExpiresAt = Date.now() + Number(data.expires_in || 3600) * 1000;
+    return this._accessToken;
   }
 
   /** Raw MCP tool call. Returns the tool's parsed JSON result. */
   async call(tool, args = {}) {
     const resp = await fetch(`${this.url}/mcp`, {
       method: "POST",
-      headers: { Authorization: `Bearer ${this.token}`, "Content-Type": "application/json" },
+      headers: { Authorization: `Bearer ${await this._bearer()}`, "Content-Type": "application/json" },
       body: JSON.stringify({ jsonrpc: "2.0", id: ++this._id, method: "tools/call", params: { name: tool, arguments: args } }),
     });
     const data = await resp.json().catch(() => null);
@@ -36,7 +68,7 @@ export class PinewellVault {
   async api(method, path, body) {
     const resp = await fetch(this.url + path, {
       method,
-      headers: { Authorization: `Bearer ${this.token}`, "Content-Type": "application/json" },
+      headers: { Authorization: `Bearer ${await this._bearer()}`, "Content-Type": "application/json" },
       body: body === undefined ? undefined : JSON.stringify(body),
     });
     const data = await resp.json().catch(() => null);

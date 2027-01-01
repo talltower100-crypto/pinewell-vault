@@ -511,7 +511,7 @@ const TOOLS = [
 function jsonRpc(id, result) { return { jsonrpc: "2.0", id, result }; }
 function jsonRpcError(id, code, message) { return { jsonrpc: "2.0", id, error: { code, message } }; }
 
-async function handleMcp(env, msg) {
+async function handleMcp(env, msg, authScope = "vault") {
   const { id, method, params } = msg || {};
   if (method === "initialize") {
     return jsonRpc(id, {
@@ -528,6 +528,9 @@ async function handleMcp(env, msg) {
   if (method === "tools/call") {
     const tool = TOOLS.find((t) => t.name === params?.name);
     if (!tool) return jsonRpcError(id, -32602, `Unknown tool: ${params?.name}`);
+    if (WRITE_TOOLS.has(tool.name) && !scopeAllowsWrite(authScope)) {
+      return jsonRpc(id, { content: [{ type: "text", text: `Error: scope "${authScope}" is read-only; ${tool.name} requires vault:write` }], isError: true });
+    }
     const missing = missingConfig(env).filter((k) => k !== "MCP_AUTH_TOKEN");
     if (missing.length && tool.name !== "generate_password") {
       return jsonRpc(id, {
@@ -546,6 +549,76 @@ async function handleMcp(env, msg) {
   return jsonRpcError(id ?? null, -32601, `Method not found: ${method}`);
 }
 
+// ---------- OAuth 2.0 Client Credentials ----------
+// POST /oauth/token  grant_type=client_credentials&client_id=..&client_secret=..&scope=vault
+// (form or JSON body, or HTTP Basic client auth). Returns a short-lived HS256
+// access_token (JWT signed with MCP_AUTH_TOKEN) accepted everywhere the static
+// bearer token is. Scopes: "vault" (full), "vault:read", "vault:write".
+const OAUTH_SCOPES = ["vault", "vault:read", "vault:write"];
+const WRITE_TOOLS = new Set(["create_login", "create_secure_note", "update_item", "delete_item", "create_folder"]);
+const b64url = (bytes) => bytesToB64(bytes).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+const b64urlDecode = (s) => b64ToBytes(s.replace(/-/g, "+").replace(/_/g, "/") + "=".repeat((4 - (s.length % 4)) % 4));
+async function signAccessToken(env, clientId, scope) {
+  const now = Math.floor(Date.now() / 1000);
+  const header = b64url(enc.encode(JSON.stringify({ alg: "HS256", typ: "JWT" })));
+  const payload = b64url(enc.encode(JSON.stringify({
+    iss: "pinewell-vault-mcp", sub: clientId, scope, iat: now, exp: now + 3600,
+    jti: bytesToB64(crypto.getRandomValues(new Uint8Array(12))),
+  })));
+  const sig = await hmac(enc.encode(env.MCP_AUTH_TOKEN), enc.encode(`${header}.${payload}`));
+  return { access_token: `${header}.${payload}.${b64url(sig)}`, token_type: "Bearer", expires_in: 3600, scope };
+}
+async function verifyAccessToken(env, token) {
+  const parts = String(token || "").split(".");
+  if (parts.length !== 3) return null;
+  const expected = await hmac(enc.encode(env.MCP_AUTH_TOKEN), enc.encode(`${parts[0]}.${parts[1]}`));
+  if (!timingSafeEqual(b64url(expected), parts[2])) return null;
+  try {
+    const payload = JSON.parse(dec.decode(b64urlDecode(parts[1])));
+    if (payload.exp < Math.floor(Date.now() / 1000)) return null;
+    return payload;
+  } catch { return null; }
+}
+async function handleTokenEndpoint(env, request) {
+  if (!env.OAUTH_CLIENT_ID || !env.OAUTH_CLIENT_SECRET) {
+    return Response.json({ error: "server_error", error_description: "OAuth client not configured (OAUTH_CLIENT_ID/OAUTH_CLIENT_SECRET secrets missing)" }, { status: 503 });
+  }
+  let params = {};
+  const ct = request.headers.get("Content-Type") || "";
+  if (ct.includes("application/json")) params = await request.json().catch(() => ({}));
+  else params = Object.fromEntries(new URLSearchParams(await request.text().catch(() => "")));
+  let clientId = params.client_id, clientSecret = params.client_secret;
+  const basic = request.headers.get("Authorization") || "";
+  if (basic.startsWith("Basic ")) {
+    const decoded = dec.decode(b64ToBytes(basic.slice(6)));
+    const i = decoded.indexOf(":");
+    if (i > 0) { clientId = decoded.slice(0, i); clientSecret = decoded.slice(i + 1); }
+  }
+  if (params.grant_type !== "client_credentials") {
+    return Response.json({ error: "unsupported_grant_type", error_description: "Only grant_type=client_credentials is supported" }, { status: 400 });
+  }
+  if (!timingSafeEqual(clientId || "", env.OAUTH_CLIENT_ID) || !timingSafeEqual(clientSecret || "", env.OAUTH_CLIENT_SECRET)) {
+    return Response.json({ error: "invalid_client", error_description: "client_id or client_secret is incorrect" }, { status: 401 });
+  }
+  const scope = String(params.scope || "vault").trim();
+  const requested = scope.split(/\s+/).filter(Boolean);
+  if (!requested.every((s) => OAUTH_SCOPES.includes(s))) {
+    return Response.json({ error: "invalid_scope", error_description: `Supported scopes: ${OAUTH_SCOPES.join(" ")}` }, { status: 400 });
+  }
+  return Response.json(await signAccessToken(env, clientId, requested.join(" ")));
+}
+// Returns { scope } for a valid static token or OAuth access token, else null.
+async function authenticate(env, request) {
+  const auth = request.headers.get("Authorization") || "";
+  const token = auth.startsWith("Bearer ") ? auth.slice(7) : "";
+  if (!token) return null;
+  if (timingSafeEqual(token, env.MCP_AUTH_TOKEN)) return { scope: "vault", via: "static-token" };
+  const payload = await verifyAccessToken(env, token);
+  if (payload) return { scope: payload.scope || "vault", via: "oauth", clientId: payload.sub };
+  return null;
+}
+const scopeAllowsWrite = (scope) => scope.split(/\s+/).some((s) => s === "vault" || s === "vault:write");
+
 // ---------- REST API (same auth + tools, plain JSON) ----------
 async function runTool(env, name, args) {
   const tool = TOOLS.find((t) => t.name === name);
@@ -557,7 +630,10 @@ async function runTool(env, name, args) {
   }
   return tool.run(env, args || {});
 }
-async function handleRest(env, request, url) {
+async function handleRest(env, request, url, authScope = "vault") {
+  if (request.method !== "GET" && url.pathname !== "/api/generate-password" && !scopeAllowsWrite(authScope)) {
+    return Response.json({ error: "insufficient_scope", error_description: `scope "${authScope}" is read-only; writes require vault:write` }, { status: 403 });
+  }
   const parts = url.pathname.split("/").filter(Boolean); // ["api", ...]
   const method = request.method;
   const body = method === "GET" || method === "DELETE" ? {} : await request.json().catch(() => ({}));
@@ -602,26 +678,42 @@ export default {
         vaultUrl: env.VAULT_URL || null,
       });
     }
+    if (url.pathname === "/.well-known/oauth-authorization-server" || url.pathname === "/.well-known/oauth-protected-resource") {
+      const origin = url.origin;
+      return Response.json({
+        issuer: origin,
+        token_endpoint: `${origin}/oauth/token`,
+        grant_types_supported: ["client_credentials"],
+        token_endpoint_auth_methods_supported: ["client_secret_post", "client_secret_basic"],
+        scopes_supported: OAUTH_SCOPES,
+        resource: `${origin}/mcp`,
+        bearer_methods_supported: ["header"],
+      });
+    }
+    if (url.pathname === "/oauth/token" || url.pathname === "/oauth2/token") {
+      if (request.method !== "POST") return Response.json({ error: "invalid_request", error_description: "POST grant_type=client_credentials" }, { status: 405 });
+      if (!env.MCP_AUTH_TOKEN) return Response.json({ error: "server_error", error_description: "MCP_AUTH_TOKEN secret not set" }, { status: 503 });
+      return handleTokenEndpoint(env, request);
+    }
     if (url.pathname !== "/mcp" && !url.pathname.startsWith("/api/")) return new Response("Not found", { status: 404 });
     if (!env.MCP_AUTH_TOKEN) return Response.json({ error: "MCP_AUTH_TOKEN secret not set" }, { status: 503 });
-    const auth = request.headers.get("Authorization") || "";
-    const token = auth.startsWith("Bearer ") ? auth.slice(7) : "";
-    if (!timingSafeEqual(token, env.MCP_AUTH_TOKEN)) {
-      return Response.json({ error: "Unauthorized" }, { status: 401 });
+    const authn = await authenticate(env, request);
+    if (!authn) {
+      return Response.json({ error: "Unauthorized", error_description: "Use the static bearer token, or get an access token from POST /oauth/token (grant_type=client_credentials)" }, { status: 401 });
     }
-    if (url.pathname.startsWith("/api/")) return handleRest(env, request, url);
+    if (url.pathname.startsWith("/api/")) return handleRest(env, request, url, authn.scope);
     if (request.method !== "POST") return new Response("Method not allowed (POST JSON-RPC to /mcp)", { status: 405 });
     let body;
     try { body = await request.json(); } catch { return Response.json(jsonRpcError(null, -32700, "Parse error"), { status: 400 }); }
     if (Array.isArray(body)) {
       const responses = [];
       for (const msg of body) {
-        const r = await handleMcp(env, msg);
+        const r = await handleMcp(env, msg, authn.scope);
         if (r) responses.push(r);
       }
       return responses.length ? Response.json(responses) : new Response(null, { status: 202 });
     }
-    const response = await handleMcp(env, body);
+    const response = await handleMcp(env, body, authn.scope);
     return response ? Response.json(response) : new Response(null, { status: 202 });
   },
 };

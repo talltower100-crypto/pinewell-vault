@@ -1,7 +1,24 @@
 # Pinewell Vault API
 
 Base URL: `https://pinewell-vault-mcp.talltower100.workers.dev`
-Auth on every `/api/*` and `/mcp` request: `Authorization: Bearer <MCP_AUTH_TOKEN>`
+
+## Auth — OAuth 2.0 Client Credentials (or static token)
+
+```sh
+curl -X POST https://pinewell-vault-mcp.talltower100.workers.dev/oauth/token \
+  -d grant_type=client_credentials \
+  -d client_id=<OAUTH_CLIENT_ID> \
+  -d client_secret=<OAUTH_CLIENT_SECRET> \
+  -d scope=vault
+# → { "access_token": "<JWT>", "token_type": "Bearer", "expires_in": 3600, "scope": "vault" }
+```
+
+- `grant_type` must be `client_credentials` (the only supported grant).
+- Client auth via form/JSON body (`client_secret_post`) or HTTP Basic (`client_secret_basic`).
+- Scopes: `vault` (full), `vault:read` (read-only — writes return 403), `vault:write`.
+- Discovery: `GET /.well-known/oauth-authorization-server`.
+- Then call `/api/*` or `/mcp` with `Authorization: Bearer <access_token>`.
+  The static `MCP_AUTH_TOKEN` also works as a bearer token (full `vault` scope).
 
 This is the plaintext API layer over the vault: the Worker decrypts ciphers
 server-side (see README.md security model). The underlying vault server API

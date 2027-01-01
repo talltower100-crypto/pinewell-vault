@@ -45,7 +45,113 @@ function timingSafeEqual(a, b) {
 }
 
 // ---------- Bitwarden crypto (EncString type 2: AES-256-CBC + HMAC-SHA256) ----------
+// Workers WebCrypto caps PBKDF2 at 100,000 iterations; Bitwarden defaults
+// to 600,000. Pure-JS SHA-256/PBKDF2-HMAC-SHA256 for higher counts, with
+// precomputed HMAC pad states so each iteration is two compressions.
+const SHA256_K = new Uint32Array([
+  0x428a2f98,0x71374491,0xb5c0fbcf,0xe9b5dba5,0x3956c25b,0x59f111f1,0x923f82a4,0xab1c5ed5,
+  0xd807aa98,0x12835b01,0x243185be,0x550c7dc3,0x72be5d74,0x80deb1fe,0x9bdc06a7,0xc19bf174,
+  0xe49b69c1,0xefbe4786,0x0fc19dc6,0x240ca1cc,0x2de92c6f,0x4a7484aa,0x5cb0a9dc,0x76f988da,
+  0x983e5152,0xa831c66d,0xb00327c8,0xbf597fc7,0xc6e00bf3,0xd5a79147,0x06ca6351,0x14292967,
+  0x27b70a85,0x2e1b2138,0x4d2c6dfc,0x53380d13,0x650a7354,0x766a0abb,0x81c2c92e,0x92722c85,
+  0xa2bfe8a1,0xa81a664b,0xc24b8b70,0xc76c51a3,0xd192e819,0xd6990624,0xf40e3585,0x106aa070,
+  0x19a4c116,0x1e376c08,0x2748774c,0x34b0bcb5,0x391c0cb3,0x4ed8aa4a,0x5b9cca4f,0x682e6ff3,
+  0x748f82ee,0x78a5636f,0x84c87814,0x8cc70208,0x90befffa,0xa4506ceb,0xbef9a3f7,0xc67178f2]);
+const SHA256_IV = new Uint32Array([0x6a09e667,0xbb67ae85,0x3c6ef372,0xa54ff53a,0x510e527f,0x9b05688c,0x1f83d9ab,0x5be0cd19]);
+const _w = new Uint32Array(64);
+function sha256Compress(state, block, offset) {
+  const w = _w;
+  for (let i = 0; i < 16; i++) {
+    const j = offset + i * 4;
+    w[i] = (block[j] << 24) | (block[j + 1] << 16) | (block[j + 2] << 8) | block[j + 3];
+  }
+  for (let i = 16; i < 64; i++) {
+    const x = w[i - 15], y = w[i - 2];
+    const s0 = ((x >>> 7) | (x << 25)) ^ ((x >>> 18) | (x << 14)) ^ (x >>> 3);
+    const s1 = ((y >>> 17) | (y << 15)) ^ ((y >>> 19) | (y << 13)) ^ (y >>> 10);
+    w[i] = (w[i - 16] + s0 + w[i - 7] + s1) | 0;
+  }
+  let a = state[0], b = state[1], c = state[2], d = state[3];
+  let e = state[4], f = state[5], g = state[6], h = state[7];
+  for (let i = 0; i < 64; i++) {
+    const S1 = ((e >>> 6) | (e << 26)) ^ ((e >>> 11) | (e << 21)) ^ ((e >>> 25) | (e << 7));
+    const ch = (e & f) ^ (~e & g);
+    const t1 = (h + S1 + ch + SHA256_K[i] + w[i]) | 0;
+    const S0 = ((a >>> 2) | (a << 30)) ^ ((a >>> 13) | (a << 19)) ^ ((a >>> 22) | (a << 10));
+    const maj = (a & b) ^ (a & c) ^ (b & c);
+    const t2 = (S0 + maj) | 0;
+    h = g; g = f; f = e; e = (d + t1) | 0;
+    d = c; c = b; b = a; a = (t1 + t2) | 0;
+  }
+  state[0] = (state[0] + a) | 0; state[1] = (state[1] + b) | 0;
+  state[2] = (state[2] + c) | 0; state[3] = (state[3] + d) | 0;
+  state[4] = (state[4] + e) | 0; state[5] = (state[5] + f) | 0;
+  state[6] = (state[6] + g) | 0; state[7] = (state[7] + h) | 0;
+}
+function sha256PadState(padByte, keyBytes) {
+  const block = new Uint8Array(64).fill(padByte);
+  for (let i = 0; i < keyBytes.length; i++) block[i] ^= keyBytes[i];
+  const state = new Uint32Array(SHA256_IV);
+  sha256Compress(state, block, 0);
+  return state;
+}
+// HMAC-SHA256 of a 32-byte message given precomputed pad states.
+// Total length = 64 (pad block) + 32 = 96 bytes.
+function hmac32(innerState, outerState, msg32, out) {
+  const block = new Uint8Array(64);
+  block.set(msg32);
+  block[32] = 0x80;
+  block[62] = 0x03; // bit length 96*8 = 768 = 0x0300
+  const st = new Uint32Array(innerState);
+  sha256Compress(st, block, 0);
+  const inner = new Uint8Array(32);
+  for (let i = 0; i < 8; i++) {
+    inner[i * 4] = st[i] >>> 24; inner[i * 4 + 1] = st[i] >>> 16;
+    inner[i * 4 + 2] = st[i] >>> 8; inner[i * 4 + 3] = st[i];
+  }
+  block.fill(0);
+  block.set(inner);
+  block[32] = 0x80;
+  block[62] = 0x03;
+  const st2 = new Uint32Array(outerState);
+  sha256Compress(st2, block, 0);
+  for (let i = 0; i < 8; i++) {
+    out[i * 4] = st2[i] >>> 24; out[i * 4 + 1] = st2[i] >>> 16;
+    out[i * 4 + 2] = st2[i] >>> 8; out[i * 4 + 3] = st2[i];
+  }
+  return out;
+}
+async function sha256Bytes(data) {
+  return new Uint8Array(await crypto.subtle.digest("SHA-256", data));
+}
+async function pbkdf2Js(password, salt, iterations, keyLen) {
+  let keyBytes = enc.encode(password);
+  if (keyBytes.length > 64) keyBytes = await sha256Bytes(keyBytes);
+  const innerState = sha256PadState(0x36, keyBytes);
+  const outerState = sha256PadState(0x5c, keyBytes);
+  const saltBytes = enc.encode(salt);
+  const out = new Uint8Array(keyLen);
+  const blocks = Math.ceil(keyLen / 32);
+  for (let blk = 1; blk <= blocks; blk++) {
+    // U1 = HMAC(password, salt || INT32_BE(blk)) — general length, use subtle.
+    const first = new Uint8Array(saltBytes.length + 4);
+    first.set(saltBytes);
+    first[saltBytes.length + 3] = blk;
+    const hmacKey = await crypto.subtle.importKey("raw", keyBytes, { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+    let u = new Uint8Array(await crypto.subtle.sign("HMAC", hmacKey, first));
+    const t = new Uint8Array(u);
+    const next = new Uint8Array(32);
+    for (let i = 1; i < iterations; i++) {
+      hmac32(innerState, outerState, u, next);
+      u.set(next);
+      for (let j = 0; j < 32; j++) t[j] ^= u[j];
+    }
+    out.set(t.subarray(0, Math.min(32, keyLen - (blk - 1) * 32)), (blk - 1) * 32);
+  }
+  return out;
+}
 async function pbkdf2(password, salt, iterations, keyLen) {
+  if (iterations > 100000) return pbkdf2Js(password, salt, iterations, keyLen);
   const key = await crypto.subtle.importKey("raw", enc.encode(password), "PBKDF2", false, ["deriveBits"]);
   const bits = await crypto.subtle.deriveBits(
     { name: "PBKDF2", hash: "SHA-256", salt: enc.encode(salt), iterations }, key, keyLen * 8);
@@ -106,9 +212,22 @@ function missingConfig(env) {
   return ["MCP_AUTH_TOKEN", "BW_EMAIL", "BW_CLIENT_ID", "BW_CLIENT_SECRET", "BW_MASTER_PASSWORD", "VAULT_URL"]
     .filter((k) => !env[k]);
 }
+// A Worker cannot fetch another Worker on the same workers.dev account
+// (returns 404); use the VAULT service binding when present.
+async function rawVaultFetch(env, path, init = {}) {
+  const base = env.VAULT_URL.replace(/\/$/, "");
+  if (env.VAULT && typeof env.VAULT.fetch === "function") {
+    // Service-binding requests carry no CF-Connecting-IP, and the vault
+    // refuses token requests without a client IP (503). Identify this
+    // internal caller with a fixed loopback address for rate limiting.
+    const headers = new Headers(init.headers || {});
+    if (!headers.has("X-Forwarded-For")) headers.set("X-Forwarded-For", "127.0.0.1");
+    return env.VAULT.fetch(base + path, { ...init, headers });
+  }
+  return fetch(base + path, init);
+}
 async function vaultLogin(env) {
   if (session && session.expiresAt > Date.now() + 60_000) return session;
-  const base = env.VAULT_URL.replace(/\/$/, "");
   const body = new URLSearchParams({
     grant_type: "client_credentials",
     scope: "api",
@@ -118,7 +237,7 @@ async function vaultLogin(env) {
     deviceIdentifier: "pinewell-vault-mcp",
     deviceName: "Pinewell Vault MCP",
   });
-  const resp = await fetch(`${base}/identity/connect/token`, {
+  const resp = await rawVaultFetch(env, "/identity/connect/token", {
     method: "POST",
     headers: { "Content-Type": "application/x-www-form-urlencoded" },
     body,
@@ -145,8 +264,7 @@ async function vaultLogin(env) {
 }
 async function vaultFetch(env, path, init = {}) {
   const s = await vaultLogin(env);
-  const base = env.VAULT_URL.replace(/\/$/, "");
-  const resp = await fetch(base + path, {
+  const resp = await rawVaultFetch(env, path, {
     ...init,
     headers: { Authorization: `Bearer ${s.accessToken}`, "Content-Type": "application/json", ...(init.headers || {}) },
   });

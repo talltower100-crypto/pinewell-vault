@@ -546,6 +546,50 @@ async function handleMcp(env, msg) {
   return jsonRpcError(id ?? null, -32601, `Method not found: ${method}`);
 }
 
+// ---------- REST API (same auth + tools, plain JSON) ----------
+async function runTool(env, name, args) {
+  const tool = TOOLS.find((t) => t.name === name);
+  const missing = missingConfig(env).filter((k) => k !== "MCP_AUTH_TOKEN");
+  if (missing.length && name !== "generate_password") {
+    const e = new Error(`Vault MCP is not configured yet. Missing Worker secrets: ${missing.join(", ")}`);
+    e.status = 503;
+    throw e;
+  }
+  return tool.run(env, args || {});
+}
+async function handleRest(env, request, url) {
+  const parts = url.pathname.split("/").filter(Boolean); // ["api", ...]
+  const method = request.method;
+  const body = method === "GET" || method === "DELETE" ? {} : await request.json().catch(() => ({}));
+  const q = Object.fromEntries(url.searchParams);
+  const route = `${method} /${parts.join("/")}`;
+  try {
+    if (route === "GET /api/status") return Response.json(await runTool(env, "vault_status"));
+    if (route === "GET /api/items") return Response.json(await runTool(env, "list_items", { query: q.query, type: q.type, limit: q.limit ? Number(q.limit) : undefined }));
+    if (route === "POST /api/items") return Response.json(await runTool(env, "create_login", body), { status: 201 });
+    if (route === "POST /api/notes") return Response.json(await runTool(env, "create_secure_note", body), { status: 201 });
+    if (route === "GET /api/folders") return Response.json(await runTool(env, "list_folders"));
+    if (route === "POST /api/folders") return Response.json(await runTool(env, "create_folder", body), { status: 201 });
+    if (route === "POST /api/generate-password") return Response.json(await runTool(env, "generate_password", body));
+    if (parts[1] === "items" && parts[2]) {
+      const id = decodeURIComponent(parts[2]);
+      if (method === "GET" && parts.length === 3) return Response.json(await runTool(env, "get_item", { id, include_secrets: q.secrets === "1" || q.secrets === "true" }));
+      if (method === "GET" && parts[3] === "password") return Response.json(await runTool(env, "get_password", { id }));
+      if (method === "GET" && parts[3] === "totp") return Response.json(await runTool(env, "get_totp", { id }));
+      if ((method === "PATCH" || method === "PUT") && parts.length === 3) return Response.json(await runTool(env, "update_item", { ...body, id }));
+      if (method === "DELETE" && parts.length === 3) return Response.json(await runTool(env, "delete_item", { id }));
+    }
+    return Response.json({ error: `No such route: ${route}`, routes: [
+      "GET /api/status", "GET /api/items?query=&type=&limit=", "POST /api/items", "POST /api/notes",
+      "GET /api/items/:id?secrets=1", "GET /api/items/:id/password", "GET /api/items/:id/totp",
+      "PATCH /api/items/:id", "DELETE /api/items/:id",
+      "GET /api/folders", "POST /api/folders", "POST /api/generate-password", "POST /mcp (MCP JSON-RPC)",
+    ] }, { status: 404 });
+  } catch (e) {
+    return Response.json({ error: e.message }, { status: e.status || 400 });
+  }
+}
+
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
@@ -558,15 +602,15 @@ export default {
         vaultUrl: env.VAULT_URL || null,
       });
     }
-    if (url.pathname !== "/mcp") return new Response("Not found", { status: 404 });
-    if (request.method === "GET") return new Response("Method not allowed (POST JSON-RPC to /mcp)", { status: 405 });
-    if (request.method !== "POST") return new Response("Method not allowed", { status: 405 });
+    if (url.pathname !== "/mcp" && !url.pathname.startsWith("/api/")) return new Response("Not found", { status: 404 });
     if (!env.MCP_AUTH_TOKEN) return Response.json({ error: "MCP_AUTH_TOKEN secret not set" }, { status: 503 });
     const auth = request.headers.get("Authorization") || "";
     const token = auth.startsWith("Bearer ") ? auth.slice(7) : "";
     if (!timingSafeEqual(token, env.MCP_AUTH_TOKEN)) {
       return Response.json({ error: "Unauthorized" }, { status: 401 });
     }
+    if (url.pathname.startsWith("/api/")) return handleRest(env, request, url);
+    if (request.method !== "POST") return new Response("Method not allowed (POST JSON-RPC to /mcp)", { status: 405 });
     let body;
     try { body = await request.json(); } catch { return Response.json(jsonRpcError(null, -32700, "Parse error"), { status: 400 }); }
     if (Array.isArray(body)) {

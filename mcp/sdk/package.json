@@ -1,0 +1,1 @@
+{"description":"SDK for Pinewell Vault (NodeWarden) via the pinewell-vault-mcp Worker","exports":{".":"./index.js"},"license":"LGPL-3.0","main":"index.js","name":"@pinewell/vault-sdk","type":"module","version":"1.0.0"}

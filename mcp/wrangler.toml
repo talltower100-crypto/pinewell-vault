@@ -5,6 +5,12 @@ compatibility_date = "2024-01-01"
 [vars]
 VAULT_URL = "https://pinewell-vault.talltower100.workers.dev"
 
+# Service binding to the vault Worker: a Worker cannot fetch another
+# Worker on the same workers.dev account (404), so calls go through this.
+[[services]]
+binding = "VAULT"
+service = "pinewell-vault"
+
 # Secrets (set with `wrangler secret put <NAME> -c mcp/wrangler.toml`
 # or in the Cloudflare dashboard > Workers > pinewell-vault-mcp >
 # Settings > Variables and Secrets):

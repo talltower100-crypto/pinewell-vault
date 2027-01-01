@@ -19,11 +19,16 @@
 import { PinewellVault } from "../sdk/index.js";
 
 const token = process.env.PINEWELL_VAULT_MCP_TOKEN;
-if (!token) {
-  console.error("Set PINEWELL_VAULT_MCP_TOKEN to the MCP_AUTH_TOKEN of the pinewell-vault-mcp Worker.");
+const clientId = process.env.PINEWELL_VAULT_CLIENT_ID;
+const clientSecret = process.env.PINEWELL_VAULT_CLIENT_SECRET;
+if (!token && !(clientId && clientSecret)) {
+  console.error("Set PINEWELL_VAULT_MCP_TOKEN, or PINEWELL_VAULT_CLIENT_ID + PINEWELL_VAULT_CLIENT_SECRET (OAuth client credentials).");
   process.exit(2);
 }
-const vault = new PinewellVault({ url: process.env.PINEWELL_VAULT_MCP_URL, token });
+const vault = new PinewellVault({
+  url: process.env.PINEWELL_VAULT_MCP_URL, token, clientId, clientSecret,
+  scope: process.env.PINEWELL_VAULT_SCOPE || "vault",
+});
 
 const [cmd, ...rest] = process.argv.slice(2);
 const flags = {};

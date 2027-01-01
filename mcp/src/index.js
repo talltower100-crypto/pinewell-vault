@@ -250,9 +250,21 @@ async function vaultLogin(env) {
     throw new Error("Vault account uses Argon2id KDF; this MCP currently supports PBKDF2 accounts only. Change KDF in vault settings or extend the MCP.");
   }
   const iterations = Number(data.KdfIterations || 600000);
-  const masterKey = await pbkdf2(env.BW_MASTER_PASSWORD, env.BW_EMAIL.trim().toLowerCase(), iterations, 32);
-  const stretched = { enc: await hkdfExpand(masterKey, "enc", 32), mac: await hkdfExpand(masterKey, "mac", 32) };
-  const userKeyBytes = await decryptBytes(data.Key, stretched.enc, stretched.mac);
+  const email = env.BW_EMAIL.trim().toLowerCase();
+  // Tolerate a stray leading/trailing space from dashboard entry.
+  const candidates = [...new Set([env.BW_MASTER_PASSWORD, env.BW_MASTER_PASSWORD.trim()])];
+  let userKeyBytes = null, lastErr = null;
+  for (const candidate of candidates) {
+    try {
+      const masterKey = await pbkdf2(candidate, email, iterations, 32);
+      const stretched = { enc: await hkdfExpand(masterKey, "enc", 32), mac: await hkdfExpand(masterKey, "mac", 32) };
+      userKeyBytes = await decryptBytes(data.Key, stretched.enc, stretched.mac);
+      break;
+    } catch (e) { lastErr = e; }
+  }
+  if (!userKeyBytes) {
+    throw new Error(`Could not unlock vault for ${email} (PBKDF2 ${iterations} iterations): ${lastErr?.message || "decrypt failed"}. BW_MASTER_PASSWORD must be the exact current vault master password.`);
+  }
   if (userKeyBytes.length < 64) throw new Error("Invalid wrapped user key from vault");
   session = {
     accessToken: data.access_token,

@@ -1,0 +1,1 @@
+{"bin":{"pinewell-vault":"./pinewell-vault.mjs"},"description":"CLI for Pinewell Vault (NodeWarden) via the pinewell-vault-mcp Worker","license":"LGPL-3.0","name":"@pinewell/vault-cli","type":"module","version":"1.0.0"}
